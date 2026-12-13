@@ -1,52 +1,49 @@
-name: ShellCheck
-
-on:
-  push:
-  pull_request:
+name: Debian installer
+on: [push, pull_request]
 
 permissions:
   contents: read
 
 jobs:
   shellcheck:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Install ShellCheck
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
-      - name: Check shell syntax
-        run: bash -n gokapi.sh
-      - name: Run ShellCheck
-        run: shellcheck gokapi.sh
-  systemd-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-      - name: Exercise install, repeat, lock and rollback
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          bash -n gokapi.sh
+          bash -n tests/smoke.sh
+          shellcheck gokapi.sh tests/smoke.sh
+
+  systemd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [12, 13]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Boot isolated Debian userspace with systemd
         run: |
-          # This disposable runner provides real systemd. Bypass only the distro gate.
-          sed '/^check_debian_version() {$/,/^}$/c\check_debian_version() { systemctl show -p Version --value >/dev/null; }' gokapi.sh > /tmp/gokapi-test.sh
-          sudo bash /tmp/gokapi-test.sh install
-          pid=$(systemctl show -p MainPID --value gokapi)
-          sudo bash /tmp/gokapi-test.sh install
-          test "$pid" = "$(systemctl show -p MainPID --value gokapi)"
-          if sudo flock /run/lock/gokapi-installer.lock bash /tmp/gokapi-test.sh update; then
-            echo 'Concurrent update unexpectedly succeeded'
-            exit 1
-          fi
-          sed 's|^ExecStart=.*|ExecStart=/usr/bin/false|' /tmp/gokapi-test.sh > /tmp/gokapi-broken.sh
-          if sudo bash /tmp/gokapi-broken.sh update --force; then
-            echo 'Broken update unexpectedly succeeded'
-            exit 1
-          fi
-          systemctl is-active --quiet gokapi
-          curl --fail --silent --output /dev/null http://127.0.0.1:53842/setup
-          sudo bash /tmp/gokapi-test.sh uninstall
-          sudo test -d /var/lib/gokapi
-      - name: Show service logs on failure
-        if: failure()
-        run: sudo journalctl -u gokapi --no-pager -n 80
+          docker build -t gk-test - <<'EOF'
+          FROM debian:${{ matrix.debian }}-slim
+          ENV container=docker
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd-sysv dbus ca-certificates
+          CMD ["/sbin/init"]
+          EOF
+          docker run -d --name deb --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp gk-test
+          docker cp gokapi.sh deb:/root/gokapi.sh
+          docker cp tests/smoke.sh deb:/root/smoke.sh
+          timeout 60 docker exec deb systemctl is-system-running --wait || docker exec deb systemctl is-system-running | grep -Fx degraded
+      - name: Test the unmodified installer
+        run: docker exec -w /root deb bash smoke.sh
+      - if: failure()
+        run: |
+          docker logs deb
+          docker exec deb journalctl -u gokapi -n 60 --no-pager
