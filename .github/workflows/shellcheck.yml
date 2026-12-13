@@ -8,7 +8,7 @@ jobs:
   shellcheck:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: |
@@ -26,9 +26,10 @@ jobs:
       matrix:
         debian: [12, 13]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Boot isolated Debian userspace with systemd
         run: |
           docker build -t gk-test - <<'EOF'
@@ -38,6 +39,8 @@ jobs:
           CMD ["/sbin/init"]
           EOF
           docker run -d --name deb --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp gk-test
+          git show 772977f293f757c8f2e5ea9dbd7c84e6deb68e10:gokapi.sh > previous.sh
+          docker cp previous.sh deb:/root/previous.sh
           docker cp gokapi.sh deb:/root/gokapi.sh
           docker cp tests/smoke.sh deb:/root/smoke.sh
           timeout 60 docker exec deb systemctl is-system-running --wait || docker exec deb systemctl is-system-running | grep -Fx degraded

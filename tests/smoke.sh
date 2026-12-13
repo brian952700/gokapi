@@ -10,7 +10,7 @@ touch /usr/local/bin/gokapi
 reject bash gokapi.sh purge --yes
 test -f /usr/local/bin/gokapi
 rm /usr/local/bin/gokapi
-GOKAPI_PORT=12345 bash -s -- install --light <gokapi.sh
+printf '%s\n' "$(cat gokapi.sh)" | GOKAPI_PORT=12345 bash -s -- install --light
 test -x /usr/local/sbin/gk
 curl -fsS -o /dev/null http://127.0.0.1:12345/setup
 old=$(pid)
@@ -41,6 +41,37 @@ old=$(pid)
 bash gokapi.sh update
 test "$old" = "$(pid)"
 reject bash gokapi.sh install --light
+cp "$config" good.json
+jq '.Port=":23457"' good.json >"$config"
+reject bash gokapi.sh install
+test "$old" = "$(pid)"
+cat good.json >"$config"
+# Log into this disposable instance and transfer a file larger than a light-mode chunk.
+site=http://127.0.0.1:23456
+csrf=$(curl -fsS "$site/login" | sed -n 's/.*name="csrf-token" value="\([^"]*\)".*/\1/p')
+test -n "$csrf"
+curl -fsS -c cookies -o /dev/null --data-urlencode "csrf-token=$csrf" \
+  -d 'username=test&password=ci-local-test-password' "$site/login"
+token=$(curl -fsS -b cookies -X POST -H 'permission: PERM_UPLOAD' "$site/auth/token" | jq -er .key)
+dd if=/dev/urandom of=sample bs=1M count=35 status=none
+split -b 16M sample part-
+uuid=$(cat /proc/sys/kernel/random/uuid)
+size=$(stat -c %s sample)
+offset=0
+for part in part-*; do
+  curl --fail-with-body -sS -b cookies -F "dztotalfilesize=$size" -F "dzchunkbyteoffset=$offset" \
+    -F "dzuuid=$uuid" -F "file=@$part" "$site/uploadChunk" | jq -e '.result=="OK"'
+  offset=$((offset + $(stat -c %s "$part")))
+done
+curl --fail-with-body -sS -X POST -H "apikey: $token" -H "uuid: $uuid" -H "filesize: $size" \
+  -H 'filename: sample.bin' -H 'allowedDownloads: 3' -H 'expiryDays: 1' "$site/api/chunk/complete" >result
+id=$(jq -er .FileInfo.Id result)
+test "$(jq -er .FileInfo.UrlDownload result)" = "$site/d?id=$id"
+curl -fsS -o /dev/null "$site/d?id=$id"
+curl -fsS -o downloaded "$site/downloadFile?id=$id"
+cmp sample downloaded
+echo 'Verified anonymous download of all 35 MiB'
+
 gk backup
 tar -tzf /var/backups/gokapi/*.tar.gz | grep -Fx etc/gokapi/config.json
 gk stop
@@ -63,7 +94,19 @@ test -s /etc/default/gokapi
 test ! -e /usr/local/sbin/gk
 bash gokapi.sh install
 curl -fsS -o /dev/null http://127.0.0.1:23456/admin
+curl -fsS -o restored "$site/downloadFile?id=$id"
+cmp sample restored
 gk purge --yes
 test ! -e /var/lib/gokapi
 test ! -e /etc/gokapi
 test ! -e /var/lib/gokapi-installer
+
+# Migrate an actual previous release without restarting its running process.
+bash previous.sh install
+old=$(pid)
+bash gokapi.sh install
+test "$(pid)" = "$old"
+test "$(cat /var/lib/gokapi-installer/origin)" = legacy
+gk status
+gk purge --yes
+id gokapi
