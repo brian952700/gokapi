@@ -45,7 +45,7 @@ jobs:
           docker cp tests/smoke.sh deb:/root/smoke.sh
           timeout 60 docker exec deb systemctl is-system-running --wait || docker exec deb systemctl is-system-running | grep -Fx degraded
       - name: Test the unmodified installer
-        run: docker exec -w /root deb bash smoke.sh
+        run: docker exec -e GK_DISPOSABLE_TEST=1 -w /root deb bash smoke.sh
       - if: failure()
         run: |
           docker logs deb

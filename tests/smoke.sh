@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+[[ ${GK_DISPOSABLE_TEST:-} == 1 && -f /.dockerenv && ! -e /usr/local/bin/gokapi &&
+    ! -e /var/lib/gokapi && ! -e /etc/gokapi ]] || { echo 'Only run inside a fresh CI container.' >&2; exit 2; }
 trap 'echo "Smoke test failed at line $LINENO" >&2' ERR
 pid() { systemctl show -p MainPID --value gokapi; }
 reject() {
@@ -10,6 +12,13 @@ touch /usr/local/bin/gokapi
 reject bash gokapi.sh purge --yes
 test -f /usr/local/bin/gokapi
 rm /usr/local/bin/gokapi
+systemd-socket-activate -l 127.0.0.1:12345 /bin/true &
+holder=$!
+sleep 1
+GOKAPI_PORT=12345 reject bash gokapi.sh install 2>conflict.log
+grep -F "已被其他进程占用" conflict.log
+kill "$holder"
+test ! -e /var/lib/gokapi-installer
 printf '%s\n' "$(cat gokapi.sh)" | GOKAPI_PORT=12345 bash -s -- install --light
 test -x /usr/local/sbin/gk
 curl -fsS -o /dev/null http://127.0.0.1:12345/setup
@@ -18,6 +27,22 @@ bash gokapi.sh install
 test "$(pid)" = "$old"
 reject flock /run/lock/gokapi-installer.lock bash gokapi.sh update
 reject gk purge
+
+# Exercise the installed updater without executing a moving main branch in CI.
+mkdir mock
+cat >mock/curl <<'EOF'
+#!/bin/bash
+if [[ ${!#} == https://raw.githubusercontent.com/brian952700/gokapi/main/gokapi.sh ]]; then
+  while [[ $1 != -o ]]; do shift; done
+  cp /root/gokapi.sh "$2"
+  exit
+fi
+exec /usr/bin/curl "$@"
+EOF
+chmod +x mock/curl
+PATH="/root/mock:$PATH" gk update
+test "$(pid)" = "$old"
+printf '0\n' | gk menu
 
 # Complete the actual v2.2.4 wizard on a different port, with no published ports.
 jq -n '{
@@ -81,11 +106,29 @@ gk start
 
 # Force the newly staged program to fail without altering the existing unit.
 # shellcheck disable=SC2016
-sed '/^    chmod 0755 .*stage\/new/a\    cp /usr/bin/false "$stage/new"' gokapi.sh >broken.sh
-reject bash broken.sh update --force
+sed -e 's/SECONDS + ${1:-30}/SECONDS + ${1:-4}/' -e '/^    chmod 0755 .*stage\/new/a\    cp /usr/bin/false "$stage/new"' gokapi.sh >broken.sh
+reject bash broken.sh update --force 2>rollback.log
+grep -F "已还原程序和服务文件" rollback.log
 systemctl is-active --quiet gokapi
 curl -fsS -o /dev/null http://127.0.0.1:23456/admin
 gk status
+
+# Simulate an older version record and an upgrade failure before touching user data.
+record=/var/lib/gokapi-installer/version
+cp "$record" actual-version
+echo 2.2.3 >"$record"
+old=$(pid)
+reject bash gokapi.sh update 2>preflight.log
+grep -F 'GOKAPI_BACKUP_CONFIRMED' preflight.log
+test "$old" = "$(pid)"
+GOKAPI_BACKUP_CONFIRMED=1 reject bash broken.sh update 2>migration.log
+grep -F '保持停止' migration.log
+test "$(cat "$record")" = 2.2.3
+test "$(pid)" = 0
+reject systemctl is-enabled --quiet gokapi
+cp actual-version "$record"
+systemctl enable gokapi
+gk start
 touch /var/lib/gokapi/data/keep
 gk uninstall
 test -f /var/lib/gokapi/data/keep

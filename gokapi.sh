@@ -171,7 +171,7 @@ download_binary() {
   archive=$tmp_dir/gokapi.zip
   url="https://github.com/Forceu/Gokapi/releases/download/v${GOKAPI_VERSION}/gokapi-${GOKAPI_VERSION}_linux-${RELEASE_ARCH}.zip"
   if [[ -t 2 && ${TERM:-dumb} != dumb ]]; then display=(--progress-bar --show-error); fi
-  curl --fail --location "${display[@]}" --retry 3 --retry-delay 2 --connect-timeout 10 \
+  curl -q --proto '=https' --proto-redir '=https' --fail --location "${display[@]}" --retry 3 --retry-delay 2 --connect-timeout 10 \
     --max-time 120 --retry-max-time 150 --output "$archive" "$url"
   printf '%s  %s\n' "$RELEASE_SHA256" "$archive" | sha256sum --check --status ||
     die "发布包 SHA-256 校验失败，已停止安装。"
@@ -280,7 +280,10 @@ register_installation() {
 }
 
 read_settings() {
-  local row bind
+  local row bind tls chunk parallel memory
+  if [[ -f $ENV_PATH ]] && ! grep -Fxq "GOKAPI_CONFIG_DIR=$CONFIG_DIR" "$ENV_PATH"; then
+    die "请检查 $ENV_PATH 中的配置目录，本脚本仅管理 $CONFIG_DIR。"
+  fi
   if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then
     [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || die "配置文件类型异常。"
     row=$(runuser -u gokapi -- jq -er '
@@ -408,7 +411,11 @@ restore_installation() {
     old=$rollback_dir/${path//\//_}
     if [[ -e $old ]]; then
       if [[ "$old" -ef "$path" ]]; then continue; fi
-      cp -a --remove-destination -- "$old" "$path" || return 1
+      if [[ $path == "$BINARY_PATH" ]]; then
+        mv -fT -- "$old" "$path" || return 1
+      else
+        cp -a --remove-destination -- "$old" "$path" || return 1
+      fi
     else
       rm -f -- "$path" || return 1
     fi
@@ -424,6 +431,7 @@ restore_installation() {
 }
 
 stage=""
+manager_tmp=""
 cleanup() {
   local status=$?
   trap - ERR INT TERM
@@ -437,6 +445,7 @@ cleanup() {
     fi
   fi
   if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+  if [[ -n $manager_tmp ]]; then rm -f -- "$manager_tmp"; fi
   if [[ -n $tmp_dir ]]; then rm -rf -- "$tmp_dir"; fi
 }
 trap cleanup EXIT
@@ -446,10 +455,10 @@ trap 'error "第 $LINENO 行执行失败（退出码 $?）。"' ERR
 
 install_manager() {
   if [[ -f "$MANAGER" ]] && cmp -s "$0" "$MANAGER"; then return 0; fi
-  local file
-  file=$(mktemp /usr/local/sbin/.gk.XXXXXXXX)
-  install -m 0755 -o root -g root "$0" "$file"
-  mv -fT "$file" "$MANAGER"
+  manager_tmp=$(mktemp /usr/local/sbin/.gk.XXXXXXXX)
+  install -m 0755 -o root -g root "$0" "$manager_tmp"
+  mv -fT "$manager_tmp" "$MANAGER"
+  manager_tmp=""
 }
 
 install_gokapi() {
@@ -536,9 +545,16 @@ show_status() {
   done < <(systemctl show gokapi -p ActiveState -p UnitFileState -p MemoryCurrent -p ActiveEnterTimestamp)
   banner
   detail "当前版本" "v$installed_version"
+  local running=false
+  case $active in
+    active) running=true; active="${GREEN}运行中${RESET}" ;;
+    inactive) active="${YELLOW}已停止${RESET}" ;;
+    failed) active="${RED}启动失败${RESET}" ;;
+  esac
+  case $enabled in enabled) enabled=已启用 ;; disabled) enabled=已禁用 ;; esac
   detail "服务状态" "$active"
   detail "开机启动" "$enabled"
-  if [[ $active == active ]]; then
+  if [[ $running == true ]]; then
     detail "服务内存" "$ram"
     detail "启动时间" "$since"
     if probe_web; then success "本机 Web 服务响应正常"; else warning "本机 Web 服务未就绪，请用 gk logs 检查。"; fi
